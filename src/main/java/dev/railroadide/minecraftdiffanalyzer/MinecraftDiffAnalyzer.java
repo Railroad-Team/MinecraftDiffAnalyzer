@@ -7,10 +7,20 @@ import dev.railroadide.minecraftdiffanalyzer.config.Config;
 import dev.railroadide.minecraftdiffanalyzer.decompiler.Decompiler;
 import dev.railroadide.minecraftdiffanalyzer.decompiler.impl.VineflowerDecompiler;
 import dev.railroadide.minecraftdiffanalyzer.decompiler.impl.VineflowerDecompilerOptions;
+import dev.railroadide.minecraftdiffanalyzer.mappings.ParchmentMappings;
 import dev.railroadide.minecraftdiffanalyzer.model.VersionManifest;
 import dev.railroadide.minecraftdiffanalyzer.model.pistonmeta.Download;
 import dev.railroadide.minecraftdiffanalyzer.model.pistonmeta.PistonMeta;
 import dev.railroadide.minecraftdiffanalyzer.util.FileUtils;
+import dev.railroadide.minecraftdiffanalyzer.util.SyntheticVariableRenamer;
+import net.fabricmc.mappingio.MappingReader;
+import net.fabricmc.mappingio.format.MappingFormat;
+import net.fabricmc.mappingio.tree.MappingTreeView;
+import net.fabricmc.mappingio.tree.MemoryMappingTree;
+import net.fabricmc.tinyremapper.IMappingProvider;
+import net.fabricmc.tinyremapper.OutputConsumerPath;
+import net.fabricmc.tinyremapper.TinyRemapper;
+import net.fabricmc.tinyremapper.TinyUtils;
 import org.jspecify.annotations.NonNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +32,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.function.BiPredicate;
 import java.util.stream.Stream;
 
@@ -33,6 +44,7 @@ import java.util.stream.Stream;
 )
 public class MinecraftDiffAnalyzer implements Callable<Integer> {
     private static final Logger LOGGER = LoggerFactory.getLogger(MinecraftDiffAnalyzer.class);
+    private static final Pattern SYNTHETIC_LOCAL_NAME_PATTERN = Pattern.compile("^(?:\\$\\$\\d+|arg\\d+|lv\\d+|p_[A-Za-z0-9_]+_?)$");
 
     @CommandLine.Spec
     private CommandLine.Model.CommandSpec spec;
@@ -63,9 +75,37 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
     @CommandLine.Option(names = {"-w", "--ignore-whitespace"}, description = "Ignore differences in whitespace")
     private boolean ignoreWhitespace;
 
+    @CommandLine.Option(names = {"--rename-synthetic-variables"}, description = "Rename decompiler-generated $$ variables to type-based names in the decompiled Java output")
+    private boolean renameSyntheticVariables;
+
+    @CommandLine.Option(names = {"--parchment"}, description = "Automatically apply the latest available Parchment parameter mappings on top of official Mojang mappings")
+    private boolean parchment;
+
+    @CommandLine.Option(names = {"--remap"}, description = "Enable JAR remapping using tiny-remapper")
+    private boolean remap;
+
+    @CommandLine.Option(names = {"--mappings1"}, description = "Path to custom mapping file for the first version")
+    private Path mappings1;
+
+    @CommandLine.Option(names = {"--mappings1-from"}, description = "Source namespace for the first custom mapping file")
+    private String mappings1From;
+
+    @CommandLine.Option(names = {"--mappings1-to"}, description = "Target namespace for the first custom mapping file")
+    private String mappings1To;
+
+    @CommandLine.Option(names = {"--mappings2"}, description = "Path to custom mapping file for the second version")
+    private Path mappings2;
+
+    @CommandLine.Option(names = {"--mappings2-from"}, description = "Source namespace for the second custom mapping file")
+    private String mappings2From;
+
+    @CommandLine.Option(names = {"--mappings2-to"}, description = "Target namespace for the second custom mapping file")
+    private String mappings2To;
+
     @Override
     public Integer call() throws Exception {
         LOGGER.info("Starting Minecraft Diff Analyzer...");
+        validateOptions();
         if (cacheDirectory != null) {
             cacheDirectory = cacheDirectory.toAbsolutePath().normalize();
         } else {
@@ -80,17 +120,17 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
         InputSource source2 = second.toSource();
 
         LOGGER.info("Preparing first version...");
-        Path version1Directory = prepareVersion(source1);
+        PreparedVersion version1 = prepareVersion(source1, 1);
         LOGGER.info("Preparing second version...");
-        Path version2Directory = prepareVersion(source2);
-        if (version1Directory == null || version2Directory == null) {
+        PreparedVersion version2 = prepareVersion(source2, 2);
+        if (version1 == null || version2 == null) {
             LOGGER.error("Failed to prepare versions for comparison.");
             return 1;
         }
 
         LOGGER.info("Decompiling versions...");
-        Path decompiledVersion1 = decompileVersion(version1Directory);
-        Path decompiledVersion2 = decompileVersion(version2Directory);
+        Path decompiledVersion1 = decompileVersion(version1);
+        Path decompiledVersion2 = decompileVersion(version2);
 
         if (decompiledVersion1 == null || decompiledVersion2 == null) {
             LOGGER.error("Failed to decompile versions for comparison.");
@@ -98,8 +138,8 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
         }
 
         if (outputFile == null) {
-            String name1 = version1Directory.getFileName().toString();
-            String name2 = version2Directory.getFileName().toString();
+            String name1 = version1.directory().getFileName().toString();
+            String name2 = version2.directory().getFileName().toString();
             outputFile = cacheDirectory.resolve(String.format("diff_%s_vs_%s.patch", name1, name2));
         }
 
@@ -198,10 +238,30 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
         }
     }
 
-    private Path decompileVersion(Path versionDirectory) {
-        Path inputDirectory = versionDirectory.resolve("jars");
-        Path outputDirectory = versionDirectory.resolve("decompiled");
+    private void validateOptions() {
+        boolean hasMappingsConfig = mappings1 != null || mappings2 != null
+                || mappings1From != null || mappings1To != null
+                || mappings2From != null || mappings2To != null;
+        if (hasMappingsConfig && !remap)
+            throw new CommandLine.ParameterException(spec.commandLine(), "Mapping options require --remap.");
+
+        if (mappings1 == null && (mappings1From != null || mappings1To != null))
+            throw new CommandLine.ParameterException(spec.commandLine(), "--mappings1-from/--mappings1-to require --mappings1.");
+
+        if (mappings2 == null && (mappings2From != null || mappings2To != null))
+            throw new CommandLine.ParameterException(spec.commandLine(), "--mappings2-from/--mappings2-to require --mappings2.");
+
+        if (parchment && !remap)
+            throw new CommandLine.ParameterException(spec.commandLine(), "--parchment requires --remap.");
+    }
+
+    private Path decompileVersion(PreparedVersion version) {
+        Path inputDirectory = remap ? remapJars(version) : version.directory().resolve("jars");
+        Path outputDirectory = version.directory().resolve("decompiled");
         try {
+            if (inputDirectory == null)
+                return null;
+
             Files.createDirectories(outputDirectory);
 
             VineflowerDecompilerOptions options = createDecompilerOptions(inputDirectory, outputDirectory);
@@ -210,11 +270,15 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
 
             LOGGER.info("Decompiling {} to {}...", inputDirectory, outputDirectory);
             decompiler.decompile(options).join();
+            if (renameSyntheticVariables) {
+                LOGGER.info("Renaming synthetic variables in {}...", outputDirectory);
+                SyntheticVariableRenamer.renameInDirectory(outputDirectory);
+            }
             LOGGER.info("Successfully decompiled {}.", inputDirectory);
 
             return outputDirectory;
         } catch (Exception exception) {
-            LOGGER.error("Error decompiling version {}", versionDirectory, exception);
+            LOGGER.error("Error decompiling version {}", version.directory(), exception);
             return null;
         }
     }
@@ -234,7 +298,7 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
         return options;
     }
 
-    private Path prepareVersion(InputSource source) throws IOException, InterruptedException {
+    private PreparedVersion prepareVersion(InputSource source, int inputIndex) throws IOException, InterruptedException {
         Path versionDirectory;
         if (source instanceof JarSource(Path jar)) {
             LOGGER.info("Using provided jar: {}", jar);
@@ -255,6 +319,17 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
                 LOGGER.info("Extracting jar to {}...", extractedDirectory);
                 FileUtils.extractZip(targetJar, extractedDirectory);
             }
+
+            MappingConfig mappingConfig = resolveCustomMapping(inputIndex, "provided jar", targetJar);
+            if (remap && mappingConfig == null)
+                throw new CommandLine.ParameterException(spec.commandLine(),
+                        "Input " + inputIndex + " uses --jar" + inputIndex + ", so a custom mapping file is required when --remap is enabled.");
+
+            if (parchment)
+                throw new CommandLine.ParameterException(spec.commandLine(),
+                        "--parchment requires version-based inputs because Parchment versions are discovered from Minecraft version metadata.");
+
+            return new PreparedVersion(versionDirectory, List.of(new PreparedJar(targetJar, mappingConfig)));
         } else if (source instanceof VersionSource(String version)) {
             LOGGER.info("Preparing version {}...", version);
             versionDirectory = cacheDirectory.resolve(version);
@@ -301,12 +376,192 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
                 LOGGER.info("Extracting server jar...");
                 FileUtils.extractZip(serverJar, serverExtracted);
             }
+
+            MappingConfig customMapping = resolveCustomMapping(inputIndex, "version " + version, null);
+            MappingConfig clientMapping = resolveVersionJarMapping(versionDirectory, version, "client", inputIndex, customMapping, pistonMeta.downloads().getClientMappings());
+            MappingConfig serverMapping = resolveVersionJarMapping(versionDirectory, version, "server", inputIndex, customMapping, pistonMeta.downloads().getServerMappings());
+
+            return new PreparedVersion(versionDirectory, List.of(
+                    new PreparedJar(clientJar, clientMapping),
+                    new PreparedJar(serverJar, serverMapping)
+            ));
         } else {
             LOGGER.error("Invalid input for the source.");
             return null;
         }
+    }
 
-        return versionDirectory;
+    private MappingConfig resolveVersionJarMapping(Path versionDirectory, String version, String jarRole, int inputIndex,
+                                                   MappingConfig customMapping, Download officialMappingsDownload) throws IOException, InterruptedException {
+        if (!remap)
+            return null;
+
+        if (customMapping != null)
+            return customMapping;
+
+        if (officialMappingsDownload == null)
+            return null;
+
+        Path mappingsDirectory = versionDirectory.resolve("mappings");
+        Files.createDirectories(mappingsDirectory);
+        Path downloadedMappings = officialMappingsDownload.downloadSync(mappingsDirectory.resolve(jarRole + "-official.txt"));
+        MappingConfig officialMapping = createOfficialMappingConfig(downloadedMappings, "official " + jarRole + " mappings for " + version);
+        if (!parchment) {
+            return officialMapping;
+        }
+
+        String parchmentVersion = ParchmentMappings.findLatestReleaseVersion(version);
+        if (parchmentVersion == null) {
+            LOGGER.warn("No Parchment release is available for Minecraft {}, using official mappings only.", version);
+            return officialMapping;
+        }
+
+        Path parchmentDirectory = versionDirectory.resolve("parchment");
+        Files.createDirectories(parchmentDirectory);
+        Path parchmentZip = ParchmentMappings.download(version, parchmentVersion, parchmentDirectory.resolve("parchment-" + version + "-" + parchmentVersion + ".zip"));
+        return createOfficialWithParchmentMappingConfig(downloadedMappings, parchmentZip,
+                "official " + jarRole + " mappings with Parchment " + parchmentVersion + " for " + version);
+    }
+
+    private MappingConfig resolveCustomMapping(int inputIndex, String sourceDescription, Path jarPath) throws IOException {
+        Path mappingPath = inputIndex == 1 ? mappings1 : mappings2;
+        String fromNamespace = inputIndex == 1 ? mappings1From : mappings2From;
+        String toNamespace = inputIndex == 1 ? mappings1To : mappings2To;
+        if (mappingPath == null)
+            return null;
+
+        Path normalizedPath = mappingPath.toAbsolutePath().normalize();
+        if (!Files.isRegularFile(normalizedPath))
+            throw new CommandLine.ParameterException(spec.commandLine(), "Mapping file does not exist: " + normalizedPath);
+
+        MappingFormat format;
+        try {
+            format = MappingReader.detectFormat(normalizedPath);
+        } catch (IOException exception) {
+            throw new CommandLine.ParameterException(spec.commandLine(),
+                    "Failed to detect mapping format for " + normalizedPath + ": " + exception.getMessage(), exception);
+        }
+
+        if (format == null)
+            throw new CommandLine.ParameterException(spec.commandLine(), "Unsupported mapping format: " + normalizedPath);
+
+        if (format == MappingFormat.PROGUARD_FILE) {
+            String resolvedFrom = fromNamespace != null ? fromNamespace : "target";
+            String resolvedTo = toNamespace != null ? toNamespace : "source";
+            return new MappingConfig(normalizedPath, resolvedFrom, resolvedTo,
+                    "custom ProGuard mappings for " + sourceDescription + (jarPath != null ? " (" + jarPath.getFileName() + ")" : ""), null);
+        }
+
+        MemoryMappingTree mappingTree = loadMappingTree(normalizedPath);
+        String resolvedFrom = fromNamespace != null ? fromNamespace : inferDefaultFromNamespace(mappingTree);
+        String resolvedTo = toNamespace != null ? toNamespace : inferDefaultToNamespace(mappingTree, resolvedFrom);
+        return new MappingConfig(normalizedPath, resolvedFrom, resolvedTo,
+                "custom mappings for " + sourceDescription + (jarPath != null ? " (" + jarPath.getFileName() + ")" : ""), null);
+    }
+
+    private static MappingConfig createOfficialMappingConfig(Path mappingPath, String description) {
+        return new MappingConfig(mappingPath, "target", "source", description, null);
+    }
+
+    private static MappingConfig createOfficialWithParchmentMappingConfig(Path officialMappingPath, Path parchmentPath, String description) {
+        return new MappingConfig(officialMappingPath, "target", "source", description, parchmentPath);
+    }
+
+    private Path remapJars(PreparedVersion version) {
+        Path remappedDirectory = version.directory().resolve("remapped-jars");
+        try {
+            deleteDirectory(remappedDirectory);
+            Files.createDirectories(remappedDirectory);
+
+            for (PreparedJar jar : version.jars()) {
+                MappingConfig mapping = jar.mapping();
+                if (mapping == null) {
+                    LOGGER.info("Skipping remap for {} because no mappings are needed.", jar.jar().getFileName());
+                    Files.copy(jar.jar(), remappedDirectory.resolve(jar.jar().getFileName()));
+                    continue;
+                }
+
+                Path remappedJar = remappedDirectory.resolve(jar.jar().getFileName());
+                LOGGER.info("Remapping {} using {} ({} -> {})...",
+                        jar.jar().getFileName(), mapping.description(), mapping.fromNamespace(), mapping.toNamespace());
+                remapJar(jar.jar(), remappedJar, mapping);
+            }
+
+            return remappedDirectory;
+        } catch (Exception exception) {
+            LOGGER.error("Failed to remap jars for {}", version.directory(), exception);
+            return null;
+        }
+    }
+
+    private void remapJar(Path inputJar, Path outputJar, MappingConfig mapping) throws IOException {
+        IMappingProvider provider = createMappingProvider(mapping);
+        TinyRemapper remapper = TinyRemapper.newRemapper()
+                .withMappings(provider)
+                .rebuildSourceFilenames(true)
+                .renameInvalidLocals(true)
+                .invalidLvNamePattern(SYNTHETIC_LOCAL_NAME_PATTERN)
+                .inferNameFromSameLvIndex(true)
+                .build();
+
+        try (OutputConsumerPath outputConsumer = new OutputConsumerPath.Builder(outputJar).build()) {
+            outputConsumer.addNonClassFiles(inputJar);
+            remapper.readInputs(inputJar);
+            remapper.apply(outputConsumer);
+        } finally {
+            remapper.finish();
+        }
+    }
+
+    private IMappingProvider createMappingProvider(MappingConfig mapping) throws IOException {
+        MemoryMappingTree mappingTree = loadMappingTree(mapping.path());
+        IMappingProvider baseProvider = TinyUtils.createMappingProvider(mappingTree, mapping.fromNamespace(), mapping.toNamespace());
+        if (mapping.parchmentPath() == null) {
+            return baseProvider;
+        }
+
+        int targetNamespace = mappingTree.getDstNamespaces().indexOf(mapping.fromNamespace());
+        if (targetNamespace < 0)
+            throw new IOException("Namespace '" + mapping.fromNamespace() + "' was not found in " + mapping.path());
+
+        IMappingProvider parchmentProvider = ParchmentMappings.createParameterMappingProvider(mapping.parchmentPath(), mappingTree, targetNamespace);
+        return out -> {
+            baseProvider.load(out);
+            parchmentProvider.load(out);
+        };
+    }
+
+    private MemoryMappingTree loadMappingTree(Path mappingPath) throws IOException {
+        MemoryMappingTree mappingTree = new MemoryMappingTree();
+        MappingReader.read(mappingPath, mappingTree);
+        return mappingTree;
+    }
+
+    private String inferDefaultFromNamespace(MemoryMappingTree mappingTree) {
+        String srcNamespace = mappingTree.getSrcNamespace();
+        List<String> dstNamespaces = mappingTree.getDstNamespaces();
+        if (dstNamespaces.contains("named")) {
+            if ("official".equals(srcNamespace) || "intermediary".equals(srcNamespace))
+                return srcNamespace;
+
+            if (dstNamespaces.size() == 1)
+                return srcNamespace;
+        }
+
+        throw new CommandLine.ParameterException(spec.commandLine(),
+                "Unable to infer the source namespace for the custom mapping file. Supply --mappings1-from/--mappings1-to or --mappings2-from/--mappings2-to.");
+    }
+
+    private String inferDefaultToNamespace(MemoryMappingTree mappingTree, String fromNamespace) {
+        List<String> dstNamespaces = mappingTree.getDstNamespaces();
+        if (!fromNamespace.equals("named") && dstNamespaces.contains("named"))
+            return "named";
+
+        if (dstNamespaces.size() == 1)
+            return dstNamespaces.getFirst();
+
+        throw new CommandLine.ParameterException(spec.commandLine(),
+                "Unable to infer the target namespace for the custom mapping file. Supply --mappings1-from/--mappings1-to or --mappings2-from/--mappings2-to.");
     }
 
     private void cleanupCacheDirectory() {
@@ -341,6 +596,15 @@ public class MinecraftDiffAnalyzer implements Callable<Integer> {
     }
 
     record JarSource(Path jar) implements InputSource {
+    }
+
+    record PreparedVersion(Path directory, List<PreparedJar> jars) {
+    }
+
+    record PreparedJar(Path jar, MappingConfig mapping) {
+    }
+
+    record MappingConfig(Path path, String fromNamespace, String toNamespace, String description, Path parchmentPath) {
     }
 
     static final class FirstInput {

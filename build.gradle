@@ -19,14 +19,20 @@ java {
 
 repositories {
     mavenCentral()
+    maven {
+        url = 'https://maven.fabricmc.net/'
+    }
 }
 
 dependencies {
     implementation 'com.google.code.gson:gson:2.13.2'
+    implementation 'com.github.javaparser:javaparser-core:3.27.1'
     implementation 'org.jspecify:jspecify:1.0.0'
     implementation 'info.picocli:picocli:4.7.7'
     implementation 'ch.qos.logback:logback-classic:1.5.18'
     implementation 'io.github.java-diff-utils:java-diff-utils:4.12'
+    implementation 'net.fabricmc:mapping-io:0.7.1'
+    implementation 'net.fabricmc:tiny-remapper:0.13.1'
     runtimeOnly 'org.fusesource.jansi:jansi:2.4.2'
     annotationProcessor 'info.picocli:picocli-codegen:4.7.7'
 }
