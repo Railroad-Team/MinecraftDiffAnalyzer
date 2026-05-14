@@ -7,11 +7,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 
 public class GithubApi {
     public static final Gson GSON = new Gson();
     private static final String API_BASE_URL = "https://api.github.com";
-    private static final HttpClient HTTP_CLIENT = HttpClient.newHttpClient();
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
     private static final String USER_AGENT = Config.getInstance().getUserAgent();
 
     public static GithubRelease getReleaseByTagName(String owner, String repo, String tagName) throws GithubApiException {
@@ -20,6 +24,7 @@ public class GithubApi {
                 .uri(URI.create(url))
                 .header("Accept", "application/vnd.github.v3+json")
                 .header("User-Agent", USER_AGENT)
+                .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build();
 

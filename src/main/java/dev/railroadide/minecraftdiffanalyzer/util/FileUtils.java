@@ -1,5 +1,8 @@
 package dev.railroadide.minecraftdiffanalyzer.util;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -13,6 +16,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public final class FileUtils {
+    private static final Logger LOGGER = LoggerFactory.getLogger(FileUtils.class);
+
     private FileUtils() {
         throw new UnsupportedOperationException("Utility class");
     }
@@ -26,6 +31,7 @@ public final class FileUtils {
     }
 
     public static void extractZip(Path jarFile, Path targetDirectory) throws IOException {
+        LOGGER.info("Extracting {} to {}...", jarFile, targetDirectory);
         try (InputStream inputStream = Files.newInputStream(jarFile);
              var zipInputStream = new ZipInputStream(inputStream)) {
             ZipEntry entry;
@@ -41,6 +47,7 @@ public final class FileUtils {
                 zipInputStream.closeEntry();
             }
         }
+        LOGGER.info("Successfully extracted {}.", jarFile);
     }
 
     public static void moveIntoPlace(Path tempFile, Path target) throws IOException {

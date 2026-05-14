@@ -10,11 +10,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.List;
 
 public record VersionManifest(Latest latest, List<Version> versions) {
     private static final URI VERSION_MANIFEST_URI = URI.create("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json");
-    private static final HttpClient HTTP_CLIENT = HttpClient.newHttpClient();
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
     private static final Gson GSON = new Gson();
 
     public static VersionManifest fetch() throws IOException, InterruptedException {
@@ -27,7 +31,10 @@ public record VersionManifest(Latest latest, List<Version> versions) {
     }
 
     private static <T> T fetchJson(URI uri, Class<T> type, String description) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(uri).GET().build();
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .timeout(Duration.ofSeconds(30))
+                .GET()
+                .build();
         HttpResponse<String> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() < 200 || response.statusCode() >= 300)
             throw new IOException("Failed to fetch " + description + " (HTTP " + response.statusCode() + ")");

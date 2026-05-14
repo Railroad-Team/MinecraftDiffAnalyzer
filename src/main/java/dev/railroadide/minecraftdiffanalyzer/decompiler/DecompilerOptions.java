@@ -7,10 +7,5 @@ public interface DecompilerOptions {
 
     Path getOutputDirectory();
 
-    default String[] toCliArgs() {
-        return new String[] {
-                "--input", getInputDirectory().toString(),
-                "--output", getOutputDirectory().toString()
-        };
-    }
+    String[] toCliArgs();
 }

@@ -95,7 +95,7 @@ public class VineflowerDecompilerOptions implements DecompilerOptions {
 
     @Override
     public String[] toCliArgs() {
-        List<String> args = new ArrayList<>(List.of(DecompilerOptions.super.toCliArgs()));
+        List<String> args = new ArrayList<>();
 
         addStringArg(args, "cfg", pathToString(configFile));
         for (Path externalLibrary : externalLibraries) {
@@ -172,21 +172,24 @@ public class VineflowerDecompilerOptions implements DecompilerOptions {
         addBoolArg(args, "verify-merges", verifyMerges);
         addBoolArg(args, "warn-inconsistent-inner-attributes", warnInconsistentInnerAttributes);
 
+        args.add(inputDirectory.toString());
+        args.add(outputDirectory.toString());
+
         return args.toArray(String[]::new);
     }
 
     private static void addFlagArg(List<String> args, String name, boolean enabled) {
         if (enabled) {
-            args.add("--" + name);
+            args.add("-" + name);
         }
     }
 
     private static void addBoolArg(List<String> args, String name, boolean value) {
-        args.add("--" + name + "=" + (value ? "1" : "0"));
+        args.add("-" + name + "=" + (value ? "1" : "0"));
     }
 
     private static void addIntArg(List<String> args, String name, int value) {
-        args.add("--" + name + "=" + value);
+        args.add("-" + name + "=" + value);
     }
 
     private static void addStringArg(List<String> args, String name, String value) {
@@ -194,7 +197,7 @@ public class VineflowerDecompilerOptions implements DecompilerOptions {
             return;
         }
 
-        args.add("--" + name + "=" + value);
+        args.add("-" + name + "=" + value);
     }
 
     private static String pathToString(Path path) {
@@ -232,12 +235,13 @@ public class VineflowerDecompilerOptions implements DecompilerOptions {
                 throw new IllegalStateException("Vineflower version " + vineflowerVersion + " does not have a compatible jar asset in the release");
 
             String downloadUrl = jarAsset.browserDownloadUrl;
-            String algorithm = jarAsset.digest != null ? jarAsset.digest.split(":")[0] : null;
-            String hash = jarAsset.digest != null ? jarAsset.digest.split(":")[1] : null;
+            String algorithm = null;
+            String hash = null;
+            if (jarAsset.digest != null && jarAsset.digest.contains(":")) {
+                algorithm = jarAsset.digest.split(":")[0];
+                hash = jarAsset.digest.split(":")[1];
+            }
             int size = jarAsset.size != null ? jarAsset.size : -1;
-
-            if (algorithm == null || hash == null)
-                throw new IllegalStateException("Vineflower version " + vineflowerVersion + " does not have a valid digest for the jar asset");
 
             if (size <= 0)
                 throw new IllegalStateException("Vineflower version " + vineflowerVersion + " does not have a valid size for the jar asset");

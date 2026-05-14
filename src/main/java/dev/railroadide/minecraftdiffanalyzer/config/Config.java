@@ -20,5 +20,5 @@ public final class Config {
     private boolean downloadSlimIfAvailable = false;
     private String vineflowerRepoOwner = "Vineflower";
     private String vineflowerRepoName = "vineflower";
-    private String vineflowerVersion = "1.10.1";
+    private String vineflowerVersion = "1.12.0";
 }

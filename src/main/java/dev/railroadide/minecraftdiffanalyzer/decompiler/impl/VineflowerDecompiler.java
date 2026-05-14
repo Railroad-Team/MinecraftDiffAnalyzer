@@ -2,6 +2,8 @@ package dev.railroadide.minecraftdiffanalyzer.decompiler.impl;
 
 import dev.railroadide.minecraftdiffanalyzer.decompiler.Decompiler;
 import dev.railroadide.minecraftdiffanalyzer.model.pistonmeta.Download;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -11,6 +13,8 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 public class VineflowerDecompiler implements Decompiler<VineflowerDecompilerOptions> {
+    private static final Logger LOGGER = LoggerFactory.getLogger(VineflowerDecompiler.class);
+
     @Override
     public CompletableFuture<Void> decompile(VineflowerDecompilerOptions options) {
         CompletableFuture<Void> future = new CompletableFuture<>();
@@ -37,6 +41,7 @@ public class VineflowerDecompiler implements Decompiler<VineflowerDecompilerOpti
         command.add(vineflowerJar.toString());
         command.addAll(Arrays.asList(cliArgs));
 
+        LOGGER.info("Starting Vineflower process: {}", String.join(" ", command));
         try {
             var process = new ProcessBuilder()
                     .command(command)
@@ -62,7 +67,12 @@ public class VineflowerDecompiler implements Decompiler<VineflowerDecompilerOpti
 
         Path cacheDirectory = versionSettings.getVineflowerCLICacheDirectory();
         Download vineflowerDownload = versionSettings.createVineflowerDownload();
-        vineflowerDownload.download(cacheDirectory).thenAccept(path ->
-                decompileWithCLI(options, path, future));
+        vineflowerDownload.download(cacheDirectory).whenComplete((path, exception) -> {
+            if (exception != null) {
+                future.completeExceptionally(exception);
+            } else {
+                decompileWithCLI(options, path, future);
+            }
+        });
     }
 }
